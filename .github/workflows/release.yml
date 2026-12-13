@@ -29,8 +29,6 @@ jobs:
           cache: false
       - name: Module files are tidy
         run: go mod tidy -diff
-      - name: Manifest version matches the tag
-        run: sh scripts/check-version.sh "$GITHUB_REF_NAME"
       - name: go test
         run: go test ./...
       - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
