@@ -1,0 +1,36 @@
+# Release build for herdr-app-tg: one static binary per target plus checksums.txt.
+version: 2
+
+project_name: herdr-app-tg
+
+builds:
+  - id: herdr-app-tg
+    main: ./cmd/herdr-tg
+    binary: herdr-app-tg
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux, windows]
+    goarch: [amd64, arm64]
+    ignore:
+      - goos: windows
+        goarch: arm64
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - formats: [binary]
+    name_template: "herdr-app-tg_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  use: git
+
+release:
+  draft: false
+  prerelease: auto

@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "title": "Herdr Telegram Bridge",
+  "palette": [
+    { "id": "start", "title": "Telegram: Start daemon" },
+    { "id": "stop", "title": "Telegram: Stop daemon" },
+    { "id": "restart", "title": "Telegram: Restart daemon" },
+    { "id": "send-test", "title": "Telegram: Send test message" }
+  ]
+}
