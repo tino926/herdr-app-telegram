@@ -1,5 +1,7 @@
 # herdr-app-telegram
 
+**English** | [繁體中文](README.zh-TW.md)
+
 > Control and monitor your **Herdr Desktop App** (`herdr-app` + `herdr-core` / `hc`) coding agents from a Telegram forum group — one topic per live agent, across both local and remote `hc` machines.
 
 Adapted for **Herdr Desktop App (`herdr-core` / `hc`)** from [permgps/herdr-telegram-agents](https://github.com/permgps/herdr-telegram-agents) (MIT License).

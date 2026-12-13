@@ -184,9 +184,11 @@ func (g *Gateway) ListAgents(ctx context.Context) ([]domain.Agent, error) {
 
 // ReadStatusLine returns the bottom context/quota status bar of the visible
 // terminal (e.g. "Ctx: 23% | 5h: 5% | 7d: 39%" or Claude Code's status bar),
-// or "" if unavailable.
+// or "" if unavailable. Uses a short timeout so slow remotes never stall replies.
 func (g *Gateway) ReadStatusLine(ctx context.Context, paneID string) string {
-	out, err := g.runHC(ctx, "read", paneID, "--json", "--lines", "0")
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := g.runHC(sctx, "read", paneID, "--json", "--lines", "0")
 	if err != nil {
 		return ""
 	}
@@ -241,7 +243,7 @@ func (g *Gateway) ReadScreen(ctx context.Context, target string, source domain.S
 
 // Prompt sends text into target and submits it with Enter.
 func (g *Gateway) Prompt(ctx context.Context, target, text string) (bool, error) {
-	_, err := g.runHC(ctx, "send", target, text)
+	_, err := g.runHC(ctx, "send", "--", target, text)
 	if err != nil {
 		return false, classifyHCError(err)
 	}
@@ -264,7 +266,7 @@ func (g *Gateway) SendKeys(ctx context.Context, target string, keys []string) er
 
 // SendText force-types literal text into a blocked terminal.
 func (g *Gateway) SendText(ctx context.Context, paneID, text string) error {
-	_, err := g.runHC(ctx, "send", "--force", paneID, text)
+	_, err := g.runHC(ctx, "send", "--force", "--", paneID, text)
 	return classifyHCError(err)
 }
 
@@ -364,11 +366,7 @@ func (g *Gateway) CreateTab(ctx context.Context, workspaceID string) (domain.Tab
 
 // StartAgent launches an agent inside the newly created terminal pane.
 func (g *Gateway) StartAgent(ctx context.Context, name, kind, paneID string, _ time.Duration) (domain.Agent, error) {
-	cmd := kind
-	if cmd == "claude" {
-		cmd = "claude"
-	}
-	if _, err := g.runHC(ctx, "send", paneID, cmd); err != nil {
+	if _, err := g.runHC(ctx, "send", "--", paneID, kind); err != nil {
 		return domain.Agent{}, classifyHCError(err)
 	}
 	t, err := g.fetchTerminal(ctx, paneID)
@@ -440,10 +438,13 @@ func (g *Gateway) streamLoop(ctx context.Context, ready chan struct{}) {
 	reconnecting := false
 
 	for ctx.Err() == nil {
-		err := g.runOneStream(ctx, markReady, reconnecting)
+		hadSnapshot, err := g.runOneStream(ctx, markReady, reconnecting)
 		markReady()
 		if ctx.Err() != nil {
 			return
+		}
+		if hadSnapshot {
+			backoff = reconnectInitial
 		}
 		reconnecting = true
 		g.log.Warn("hc events stream ended, reconnecting", slog.Any("err", err), slog.Duration("wait", backoff))
@@ -459,17 +460,18 @@ func (g *Gateway) streamLoop(ctx context.Context, ready chan struct{}) {
 	}
 }
 
-func (g *Gateway) runOneStream(ctx context.Context, markReady func(), emitReset bool) error {
+func (g *Gateway) runOneStream(ctx context.Context, markReady func(), emitReset bool) (bool, error) {
 	cmd := exec.CommandContext(ctx, g.hcBin, "events", "--json")
+	cmd.WaitDelay = 2 * time.Second
 	hideConsole(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return false, err
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		_ = cmd.Wait()
@@ -477,6 +479,7 @@ func (g *Gateway) runOneStream(ctx context.Context, markReady func(), emitReset 
 
 	reader := bufio.NewReaderSize(stdout, 256*1024)
 	firstLine := true
+	hadSnapshot := false
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
@@ -488,6 +491,7 @@ func (g *Gateway) runOneStream(ctx context.Context, markReady func(), emitReset 
 				if snapErr := g.applySnapshot(line); snapErr != nil {
 					g.log.Warn("hc snapshot parse error", slog.Any("err", snapErr))
 				} else {
+					hadSnapshot = true
 					markReady()
 					if emitReset {
 						g.emit(ctx, domain.HerdrEvent{Kind: domain.StreamReset})
@@ -501,11 +505,11 @@ func (g *Gateway) runOneStream(ctx context.Context, markReady func(), emitReset 
 			if errors.Is(err, io.EOF) {
 				msg := strings.TrimSpace(stderr.String())
 				if msg != "" {
-					return fmt.Errorf("hc events eof: %s", msg)
+					return hadSnapshot, fmt.Errorf("hc events eof: %s", msg)
 				}
-				return io.EOF
+				return hadSnapshot, io.EOF
 			}
-			return err
+			return hadSnapshot, err
 		}
 	}
 }
@@ -568,9 +572,18 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 		}
 		g.mu.Lock()
 		g.cache[t.Address] = t
+		if g.lockedTitle[t.Address] == "" {
+			if raw := toDomainAgent(t); raw.Name != "" {
+				g.lockedTitle[t.Address] = raw.Name
+			}
+		}
+		tracked := isTrackedAgent(t)
+		var a domain.Agent
+		if tracked {
+			a = g.domainAgentLocked(t)
+		}
 		g.mu.Unlock()
-		if isTrackedAgent(t) {
-			a := toDomainAgent(t)
+		if tracked {
 			g.emit(ctx, domain.HerdrEvent{
 				Kind:        domain.PaneAgentDetected,
 				PaneID:      a.PaneID,
@@ -614,9 +627,17 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 			}
 		}
 
+		g.mu.Lock()
+		if g.lockedTitle[prev.Address] == "" {
+			if raw := toDomainAgent(prev); raw.Name != "" {
+				g.lockedTitle[prev.Address] = raw.Name
+			}
+		}
 		nowTracked := isTrackedAgent(prev)
+		a := g.domainAgentLocked(prev)
+		g.mu.Unlock()
+
 		if !wasTracked && nowTracked {
-			a := toDomainAgent(prev)
 			g.emit(ctx, domain.HerdrEvent{
 				Kind:        domain.PaneAgentDetected,
 				PaneID:      a.PaneID,
@@ -628,7 +649,6 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 		}
 		if wasTracked && !nowTracked {
 			final := prevStatus
-			a := toDomainAgent(prev)
 			g.emit(ctx, domain.HerdrEvent{
 				Kind:        domain.PaneAgentDetected,
 				PaneID:      a.PaneID,
@@ -640,7 +660,6 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 			return
 		}
 		if nowTracked {
-			a := toDomainAgent(prev)
 			g.emit(ctx, domain.HerdrEvent{
 				Kind:        domain.PaneAgentStatusChanged,
 				PaneID:      a.PaneID,
@@ -695,13 +714,18 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 		}
 		g.mu.Lock()
 		t, ok := g.cache[p.Terminal]
+		var a domain.Agent
+		emit := false
 		if ok && payload.Labels != nil {
 			t.Labels = payload.Labels
 			g.cache[p.Terminal] = t
+			if isTrackedAgent(t) {
+				a = g.domainAgentLocked(t)
+				emit = true
+			}
 		}
 		g.mu.Unlock()
-		if ok && isTrackedAgent(t) {
-			a := toDomainAgent(t)
+		if emit {
 			g.emit(ctx, domain.HerdrEvent{
 				Kind:        domain.PaneUpdated,
 				PaneID:      a.PaneID,

@@ -2,9 +2,9 @@
   "place": "none",
   "title": "Herdr Telegram Bridge",
   "palette": [
-    { "id": "start", "title": "Telegram: Start daemon" },
-    { "id": "stop", "title": "Telegram: Stop daemon" },
-    { "id": "restart", "title": "Telegram: Restart daemon" },
-    { "id": "send-test", "title": "Telegram: Send test message" }
+    { "command": "herdr-telegram.start", "title": "Telegram: Start daemon" },
+    { "command": "herdr-telegram.stop", "title": "Telegram: Stop daemon" },
+    { "command": "herdr-telegram.restart", "title": "Telegram: Restart daemon" },
+    { "command": "herdr-telegram.send-test", "title": "Telegram: Send test message" }
   ]
 }

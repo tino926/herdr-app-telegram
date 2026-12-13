@@ -282,6 +282,11 @@ func extractSessionTuple(t hcTerminal) domain.SessionTuple {
 		}
 	case "opencode":
 		for i, arg := range argv {
+			if strings.HasPrefix(arg, "--session=") {
+				if val := strings.TrimPrefix(arg, "--session="); val != "" {
+					return domain.SessionTuple{Source: "hc", Agent: "opencode", Kind: "id", Value: val}
+				}
+			}
 			if (arg == "-s" || arg == "--session") && i+1 < len(argv) && argv[i+1] != "" {
 				return domain.SessionTuple{Source: "hc", Agent: "opencode", Kind: "id", Value: argv[i+1]}
 			}

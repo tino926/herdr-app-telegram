@@ -1,20 +1,20 @@
 // Herdr App mod for herdr-app-telegram:
 // - Auto-starts the Telegram bridge daemon via `hc` when Herdr opens (configurable).
 // - Shows a compact live status row in the sidebar (and dot in narrow rail).
-// - Opens a popup menu to start/stop/restart/send-test and toggle auto-start.
+// - Opens a popup menu that delegates actions to the persistent sidebar instance.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  checking, closeOverlay, exec, hc, layout, nextCommand, openOverlay,
-  props, setShared, shared, theme, window,
+  checking, closeOverlay, exec, hc, layout, nextCommand, notify,
+  openOverlay, props, run, setShared, shared, theme, window,
 } from "herdr";
 
 const AUTO_START_KEY = "herdr-telegram.autoStart";
 const STATE_KEY = "herdr-telegram.state";
 const SIDEBAR_ID = "sidebar";
 const DEFAULT_SIDEBAR_WIDTH = 268;
-const POLL_MS = 15000;
+const POLL_MS = 30000;
 
 const autoStartEnabled = () => shared(AUTO_START_KEY) !== false;
 const icon = (name, size) => svg(`mods/workspace-chrome/${name}.svg`).size(size).flex_none();
@@ -41,9 +41,18 @@ function parseStatus(res) {
     agents: agentsMatch ? Number(agentsMatch[1]) : null,
     telegram: tgMatch ? tgMatch[1] : null,
     notConfigured,
-    raw: out,
-    checkedAt: Date.now(),
+    error: null,
   };
+}
+
+function stateEqual(a, b) {
+  return Boolean(a?.running) === Boolean(b?.running)
+    && (a?.pid ?? null) === (b?.pid ?? null)
+    && (a?.agents ?? null) === (b?.agents ?? null)
+    && (a?.telegram ?? null) === (b?.telegram ?? null)
+    && Boolean(a?.notConfigured) === Boolean(b?.notConfigured)
+    && (a?.error ?? null) === (b?.error ?? null)
+    && (a?.busy ?? null) === (b?.busy ?? null);
 }
 
 export default class HerdrTelegram extends View {
@@ -51,14 +60,16 @@ export default class HerdrTelegram extends View {
     const opts = props() ?? {};
     this.isMenu = Boolean(opts.menu);
     this.bin = opts.bin || "herdr-app-tg";
-    this.busy = null;
+    this.refreshing = false;
     this.autoTried = false;
 
     if (checking() || this.isMenu) return;
 
     this.refresh(cx, true);
     cx.timer.every(POLL_MS, cx => {
-      if (window()?.visible && !this.busy) this.refresh(cx, false);
+      if (window()?.visible && !this.refreshing && !this.getState().busy) {
+        this.refresh(cx, false);
+      }
     });
     cx.spawn(async cx => {
       while (true) {
@@ -70,11 +81,28 @@ export default class HerdrTelegram extends View {
   }
 
   getState() {
-    return shared(STATE_KEY) ?? { running: false, pid: null, agents: null, telegram: null, notConfigured: false };
+    return shared(STATE_KEY) ?? {
+      running: false, pid: null, agents: null, telegram: null,
+      notConfigured: false, error: null, busy: null,
+    };
   }
 
+  // Only write shared state when a visible field actually changed so we never
+  // trigger unnecessary window-wide mod re-renders or shared.json disk writes.
   setState(next) {
-    setShared(STATE_KEY, next);
+    const cur = this.getState();
+    const merged = {
+      running: Boolean(next.running),
+      pid: next.pid ?? null,
+      agents: next.agents ?? null,
+      telegram: next.telegram ?? null,
+      notConfigured: Boolean(next.notConfigured),
+      error: next.error ?? null,
+      busy: next.busy ?? null,
+    };
+    if (!stateEqual(cur, merged)) {
+      setShared(STATE_KEY, merged);
+    }
   }
 
   handleCommand(cmd, cx) {
@@ -85,6 +113,8 @@ export default class HerdrTelegram extends View {
   }
 
   refresh(cx, allowAutoStart) {
+    if (this.refreshing) return;
+    this.refreshing = true;
     cx.spawn(async cx => {
       try {
         const res = await exec(this.bin, ["status"], { timeout: 5000 });
@@ -92,102 +122,95 @@ export default class HerdrTelegram extends View {
         this.setState(st);
         if (allowAutoStart && !this.autoTried && !st.running && !st.notConfigured && autoStartEnabled()) {
           this.autoTried = true;
-          await this.spawnDaemon();
+          this.setState({ ...st, busy: "Starting…" });
+          await this.spawnDaemon(cx);
           const after = await exec(this.bin, ["status"], { timeout: 5000 });
           this.setState(parseStatus(after));
         }
       } catch (e) {
         this.setState({
+          ...this.getState(),
           running: false,
+          busy: null,
           error: String(e?.message ?? e),
-          checkedAt: Date.now(),
         });
+      } finally {
+        this.refreshing = false;
       }
-      cx.notify();
     });
   }
 
-  async spawnDaemon() {
+  async spawnDaemon(cx) {
     await hc(["run", "--bg", "--outlive-parent", "--name", "herdr-app-tg", "--", this.bin, "daemon"]);
-    await new Promise(r => setTimeout(r, 2500));
+    await cx.sleep(2500);
   }
 
-  startDaemon(cx, closeMenu = false) {
-    if (this.busy) return;
-    this.busy = "Starting…";
-    cx.notify();
+  startDaemon(cx) {
+    if (this.getState().busy) return;
+    this.setState({ ...this.getState(), busy: "Starting…" });
     cx.spawn(async cx => {
       try {
-        await this.spawnDaemon();
+        await this.spawnDaemon(cx);
         const res = await exec(this.bin, ["status"], { timeout: 5000 });
         this.setState(parseStatus(res));
       } catch (e) {
-        this.setState({ ...this.getState(), running: false, error: String(e?.message ?? e) });
-      } finally {
-        this.busy = null;
-        if (closeMenu && props()?.overlay) closeOverlay(props().overlay);
-        cx.notify();
+        this.setState({ ...this.getState(), running: false, busy: null, error: String(e?.message ?? e) });
       }
     });
   }
 
-  stopDaemon(cx, closeMenu = false) {
-    if (this.busy) return;
-    this.busy = "Stopping…";
-    cx.notify();
+  stopDaemon(cx) {
+    if (this.getState().busy) return;
+    this.setState({ ...this.getState(), busy: "Stopping…" });
     cx.spawn(async cx => {
       try {
         await exec(this.bin, ["stop"], { timeout: 8000 });
         const res = await exec(this.bin, ["status"], { timeout: 5000 });
         this.setState(parseStatus(res));
       } catch (e) {
-        this.setState({ ...this.getState(), error: String(e?.message ?? e) });
-      } finally {
-        this.busy = null;
-        if (closeMenu && props()?.overlay) closeOverlay(props().overlay);
-        cx.notify();
+        this.setState({ ...this.getState(), busy: null, error: String(e?.message ?? e) });
       }
     });
   }
 
-  restartDaemon(cx, closeMenu = false) {
-    if (this.busy) return;
-    this.busy = "Restarting…";
-    cx.notify();
+  restartDaemon(cx) {
+    if (this.getState().busy) return;
+    this.setState({ ...this.getState(), busy: "Restarting…" });
     cx.spawn(async cx => {
       try {
         await exec(this.bin, ["stop"], { timeout: 8000 }).catch(() => {});
-        await new Promise(r => setTimeout(r, 800));
-        await this.spawnDaemon();
+        await cx.sleep(800);
+        await this.spawnDaemon(cx);
         const res = await exec(this.bin, ["status"], { timeout: 5000 });
         this.setState(parseStatus(res));
       } catch (e) {
-        this.setState({ ...this.getState(), error: String(e?.message ?? e) });
-      } finally {
-        this.busy = null;
-        if (closeMenu && props()?.overlay) closeOverlay(props().overlay);
-        cx.notify();
+        this.setState({ ...this.getState(), busy: null, error: String(e?.message ?? e) });
       }
     });
   }
 
-  sendTest(cx, closeMenu = false) {
-    if (this.busy) return;
-    this.busy = "Sending…";
-    cx.notify();
+  sendTest(cx) {
+    if (this.getState().busy) return;
+    this.setState({ ...this.getState(), busy: "Sending…" });
     cx.spawn(async cx => {
       try {
-        await exec(this.bin, ["send-test"], { timeout: 10000 });
-      } catch {}
-      this.busy = null;
-      if (closeMenu && props()?.overlay) closeOverlay(props().overlay);
-      cx.notify();
+        const res = await exec(this.bin, ["send-test"], { timeout: 10000 });
+        if (res?.code === 0) {
+          notify({ title: "Telegram Bridge", body: "Test message sent.", level: "info" });
+        } else {
+          notify({ title: "Telegram Bridge", body: (res?.stderr || res?.stdout || "Send test failed").trim(), level: "error" });
+        }
+      } catch (e) {
+        notify({ title: "Telegram Bridge", body: String(e?.message ?? e), level: "error" });
+      } finally {
+        this.setState({ ...this.getState(), busy: null });
+      }
     });
   }
 
   statusDot(t, st) {
     const dot = div().size(7).rounded_full().flex_none();
-    if (this.busy) return dot.bg(t.working);
+    if (st.busy) return dot.bg(t.working);
     if (st.error) return dot.bg(t.blocked);
     if (st.running) return dot.bg(t.done);
     return dot.border(1.5).border_color(t.idle ?? t.dim);
@@ -204,8 +227,8 @@ export default class HerdrTelegram extends View {
   renderMenu(t) {
     const st = this.getState();
     const autoOn = autoStartEnabled();
-    const summary = this.busy
-      ? this.busy
+    const summary = st.busy
+      ? st.busy
       : st.running
         ? `Running${st.pid ? ` (pid ${st.pid})` : ""}${st.agents !== null ? ` · ${st.agents} agents` : ""}`
         : st.notConfigured
@@ -214,19 +237,26 @@ export default class HerdrTelegram extends View {
             ? "Error: binary unreachable"
             : "Stopped";
 
+    // Delegate lifecycle commands to the persistent sidebar view so dismissing
+    // this popup never cancels an in-flight stop/start/restart task.
+    const fire = cmd => () => {
+      if (props()?.overlay) closeOverlay(props().overlay);
+      run(`herdr-telegram.${cmd}`);
+    };
+
     return v_flex().w_full().p(5).bg(t.popover).text_size(12.5)
       .child(h_flex().px(8).pt(4).pb(6).gap(7).items_center()
         .child(this.statusDot(t, st))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(summary)))
       .child(div().h(1).mx(8).my(3).bg(t.border))
       .when(!st.running, el => el.child(
-        this.menuItem(t, "tg-start", "Start daemon", (_e, cx) => this.startDaemon(cx, true))
+        this.menuItem(t, "tg-start", "Start daemon", fire("start"))
       ))
       .when(st.running, el => el
-        .child(this.menuItem(t, "tg-restart", "Restart daemon", (_e, cx) => this.restartDaemon(cx, true)))
-        .child(this.menuItem(t, "tg-stop", "Stop daemon", (_e, cx) => this.stopDaemon(cx, true)))
+        .child(this.menuItem(t, "tg-restart", "Restart daemon", fire("restart")))
+        .child(this.menuItem(t, "tg-stop", "Stop daemon", fire("stop")))
       )
-      .child(this.menuItem(t, "tg-test", "Send test message", (_e, cx) => this.sendTest(cx, true)))
+      .child(this.menuItem(t, "tg-test", "Send test message", fire("send-test")))
       .child(div().h(1).mx(8).my(4).bg(t.border))
       .child(this.menuItem(
         t,
@@ -253,8 +283,8 @@ export default class HerdrTelegram extends View {
       props: { menu: true, bin: this.bin },
     });
 
-    const badge = this.busy
-      ? this.busy
+    const badge = st.busy
+      ? st.busy
       : st.running
         ? (st.agents !== null ? `${st.agents} agents` : "On")
         : st.notConfigured
