@@ -266,8 +266,10 @@ func extractSessionTuple(t hcTerminal) domain.SessionTuple {
 	if t.Status == nil || t.Foreground == nil {
 		return domain.SessionTuple{}
 	}
-	kind := normalizeKind(t.Status.App)
-	argv := t.Foreground.Argv
+	return extractSessionFromArgv(normalizeKind(t.Status.App), t.Foreground.Argv)
+}
+
+func extractSessionFromArgv(kind string, argv []string) domain.SessionTuple {
 	switch kind {
 	case "agy":
 		for i, arg := range argv {
@@ -293,4 +295,18 @@ func extractSessionTuple(t hcTerminal) domain.SessionTuple {
 		}
 	}
 	return domain.SessionTuple{}
+}
+
+func extractSessionFromCommandLine(kind, cmdline string) domain.SessionTuple {
+	if cmdline == "" {
+		return domain.SessionTuple{}
+	}
+	// Trim surrounding quotes on whitespace-split tokens (sufficient for flags
+	// like --conversation=<uuid> or -s <id>).
+	raw := strings.Fields(cmdline)
+	tokens := make([]string, 0, len(raw))
+	for _, tok := range raw {
+		tokens = append(tokens, strings.Trim(tok, `"'`))
+	}
+	return extractSessionFromArgv(kind, tokens)
 }

@@ -36,10 +36,11 @@ type Gateway struct {
 
 	events chan domain.Event
 
-	mu          sync.RWMutex
-	cache       map[string]hcTerminal
-	lockedTitle map[string]string
-	cacheWarm   bool
+	mu            sync.RWMutex
+	cache         map[string]hcTerminal
+	lockedTitle   map[string]string
+	lockedSession map[string]domain.SessionTuple
+	cacheWarm     bool
 
 	runMu  sync.Mutex
 	cancel context.CancelFunc
@@ -67,9 +68,10 @@ func NewGateway(hcBin, appBin string, log *slog.Logger) *Gateway {
 		hcBin:  hcBin,
 		appBin: appBin,
 		log:    log,
-		events:      make(chan domain.Event, eventBuffer),
-		cache:       make(map[string]hcTerminal),
-		lockedTitle: make(map[string]string),
+		events:        make(chan domain.Event, eventBuffer),
+		cache:         make(map[string]hcTerminal),
+		lockedTitle:   make(map[string]string),
+		lockedSession: make(map[string]domain.SessionTuple),
 	}
 }
 
@@ -391,14 +393,30 @@ func (g *Gateway) ClosePane(ctx context.Context, paneID string) error {
 }
 
 // AgentSession returns the transient session tuple for paneID when known.
-func (g *Gateway) AgentSession(_ context.Context, paneID string) (domain.SessionTuple, error) {
+func (g *Gateway) AgentSession(ctx context.Context, paneID string) (domain.SessionTuple, error) {
 	g.mu.RLock()
 	t, ok := g.cache[paneID]
+	cached := g.lockedSession[paneID]
 	g.mu.RUnlock()
 	if !ok {
-		return domain.SessionTuple{}, nil
+		return cached, nil
 	}
-	return extractSessionTuple(t), nil
+	if tup := extractSessionTuple(t); tup.Digest() != "" {
+		g.mu.Lock()
+		g.lockedSession[paneID] = tup
+		g.mu.Unlock()
+		return tup, nil
+	}
+	if cached.Digest() != "" {
+		return cached, nil
+	}
+	if tup := g.probeChildSession(ctx, t); tup.Digest() != "" {
+		g.mu.Lock()
+		g.lockedSession[paneID] = tup
+		g.mu.Unlock()
+		return tup, nil
+	}
+	return domain.SessionTuple{}, nil
 }
 
 // AgentSessions returns known session tuples for all cached terminals.
@@ -407,11 +425,36 @@ func (g *Gateway) AgentSessions(_ context.Context) (map[string]domain.SessionTup
 	defer g.mu.RUnlock()
 	out := make(map[string]domain.SessionTuple)
 	for addr, t := range g.cache {
-		if tup := extractSessionTuple(t); tup.Digest() != "" {
+		tup := extractSessionTuple(t)
+		if tup.Digest() == "" {
+			tup = g.lockedSession[addr]
+		}
+		if tup.Digest() != "" {
 			out[addr] = tup
 		}
 	}
 	return out, nil
+}
+
+// probeChildSession inspects the direct child process on local Windows shells
+// when hc reports the parent shell (e.g. pwsh.exe) as foreground instead of
+// agy.exe or opencode.exe.
+func (g *Gateway) probeChildSession(ctx context.Context, t hcTerminal) domain.SessionTuple {
+	if t.Status == nil || t.PID <= 0 || strings.Contains(t.Address, "/") {
+		return domain.SessionTuple{}
+	}
+	kind := normalizeKind(t.Status.App)
+	var procName string
+	switch kind {
+	case "agy":
+		procName = "agy.exe"
+	case "opencode":
+		procName = "opencode.exe"
+	default:
+		return domain.SessionTuple{}
+	}
+	cmdline := findChildCommandLine(ctx, t.PID, procName)
+	return extractSessionFromCommandLine(kind, cmdline)
 }
 
 // PaneProcesses returns the foreground PID of the terminal when known.
@@ -527,15 +570,28 @@ func (g *Gateway) applySnapshot(line []byte) error {
 	}
 	g.mu.Lock()
 	g.cache = next
+	var needProbe []hcTerminal
 	for addr, t := range next {
 		if g.lockedTitle[addr] == "" {
 			if a := toDomainAgent(t); a.Name != "" {
 				g.lockedTitle[addr] = a.Name
 			}
 		}
+		if tup := extractSessionTuple(t); tup.Digest() != "" {
+			g.lockedSession[addr] = tup
+		} else if g.lockedSession[addr].Digest() == "" && isTrackedAgent(t) && !strings.Contains(addr, "/") {
+			needProbe = append(needProbe, t)
+		}
 	}
 	g.cacheWarm = true
 	g.mu.Unlock()
+	for _, t := range needProbe {
+		if tup := g.probeChildSession(context.Background(), t); tup.Digest() != "" {
+			g.mu.Lock()
+			g.lockedSession[t.Address] = tup
+			g.mu.Unlock()
+		}
+	}
 	return nil
 }
 
@@ -756,6 +812,7 @@ func (g *Gateway) applyTerminalEvent(ctx context.Context, p hcEventParams) {
 		if p.Type == "removed" {
 			delete(g.cache, p.Terminal)
 			delete(g.lockedTitle, p.Terminal)
+			delete(g.lockedSession, p.Terminal)
 		} else if existed {
 			prev.State = "finished"
 			g.cache[p.Terminal] = prev
@@ -783,6 +840,11 @@ func (g *Gateway) domainAgentLocked(t hcTerminal) domain.Agent {
 	// explicit hc name override, preventing topic title churn during tool runs.
 	if (t.Name == nil || strings.TrimSpace(*t.Name) == "") && g.lockedTitle[t.Address] != "" {
 		a.Name = g.lockedTitle[t.Address]
+	}
+	// Preserve a known session digest even if Windows hc temporarily reports
+	// the parent shell (pwsh.exe) as foreground instead of agy.exe/opencode.exe.
+	if cached := g.lockedSession[t.Address]; cached.Digest() != "" {
+		a.SessionDigest = cached.Digest()
 	}
 	return a
 }

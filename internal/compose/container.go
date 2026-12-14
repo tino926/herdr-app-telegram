@@ -315,19 +315,36 @@ func BuildSupervisor(env PluginEnv, log *slog.Logger) *Supervisor {
 // process started). Each reader rejects the kinds it does not know with
 // ErrNoReply, and the chain keeps a reader's ErrReplyPending over a later
 // reader's "unsupported agent".
+// localOnlyReplySource skips local filesystem transcript readers for remote hc
+// agents (addresses containing "/", e.g. "gpu3/t13"), returning
+// ErrUnsupportedAgent so outbound falls back silently to screen capture without
+// posting false "unreadable replies" warnings.
+type localOnlyReplySource struct {
+	inner domain.ReplySource
+}
+
+func (s localOnlyReplySource) LastReply(ctx context.Context, agent domain.Agent) (domain.Reply, error) {
+	if strings.Contains(agent.PaneID, "/") {
+		return domain.Reply{}, fmt.Errorf("%w: remote agent %q", domain.ErrUnsupportedAgent, agent.PaneID)
+	}
+	return s.inner.LastReply(ctx, agent)
+}
+
 func replySources(sessions func(context.Context) (map[string]domain.SessionTuple, error),
 	session func(context.Context, string) (domain.SessionTuple, error),
 	openCodeExport func(context.Context, string) ([]byte, error),
 	processes func(context.Context, string) ([]int, error), started func(int) (time.Time, bool),
-	log *slog.Logger) domain.MultiReplySource {
-	return domain.MultiReplySource{
-		transcript.NewReader(sessions, log),
-		transcript.NewOpenCodeReader(session, openCodeExport, log),
-		transcript.NewCodexReader(session, log),
-		transcript.NewAgyReader(session, log),
-		transcript.NewPiReader(session, log),
-		transcript.NewCommandCodeReader(sessions, log),
-		transcript.NewMuseReader(processes, started, log),
+	log *slog.Logger) domain.ReplySource {
+	return localOnlyReplySource{
+		inner: domain.MultiReplySource{
+			transcript.NewReader(sessions, log),
+			transcript.NewOpenCodeReader(session, openCodeExport, log),
+			transcript.NewCodexReader(session, log),
+			transcript.NewAgyReader(session, log),
+			transcript.NewPiReader(session, log),
+			transcript.NewCommandCodeReader(sessions, log),
+			transcript.NewMuseReader(processes, started, log),
+		},
 	}
 }
 
